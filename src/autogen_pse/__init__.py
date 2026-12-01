@@ -1,6 +1,7 @@
 """Planner-Specialist-Evaluator 三角色 Agent 框架。"""
 
 from .config import settings
+from .logging_config import configure_logging
 from .orchestrator import create_pse_team, run_task
 from .agents import create_planner, create_specialist, create_evaluator
 from .tools import (
@@ -12,6 +13,7 @@ from .tools import (
 )
 
 __all__ = [
+    "configure_logging",
     "create_pse_team",
     "run_task",
     "create_planner",

@@ -21,10 +21,20 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 from autogen_pse.config import settings  # noqa: E402
+from autogen_pse.logging_config import configure_logging, line_tag  # noqa: E402
 
 TASKS_DIR = ROOT / "tasks"
 TRACE_DIR = ROOT / "outputs" / "traces"
 WEB_DIST = ROOT / "web" / "dist"
+
+
+async def _stderr_chunks(proc):
+    """把子进程 stderr 逐行转成 SSE 事件（日志行按级别打标签，其余记 [stderr]）。"""
+    data = await proc.stderr.read()
+    for line in data.decode("utf-8", errors="replace").splitlines():
+        if line.strip():
+            yield f"data: {line_tag(line)} {line}\n\n"
+
 
 # 外部数据目录从 .env 经 settings 读取（与 config.py 统一，不再重复解析 .env）
 _ASSET_LENS_DIR = settings.ASSET_LENS_DIR
@@ -105,6 +115,9 @@ async def auth_middleware(request: Request, call_next):
 
 @app.on_event("startup")
 async def _startup_check():
+    # 在启动钩子里配日志，而不是模块导入时：import 即有副作用会让本模块难以
+    # 被测试或其它进程复用（会清掉对方的 root handler）。
+    configure_logging()
     if not settings.WEB_AUTH_TOKEN:
         print(
             "\n⚠️  [安全提示] WEB_AUTH_TOKEN 未设置，Web 接口无鉴权。"
@@ -152,11 +165,8 @@ async def run_task(task_name: str):
                 if not line:
                     break
                 yield f"data: [prepare] {line.decode('utf-8', errors='replace').rstrip()}\n\n"
-            stderr_data = await prep_process.stderr.read()
-            if stderr_data:
-                for line in stderr_data.decode("utf-8", errors="replace").split("\n"):
-                    if line.strip():
-                        yield f"data: [stderr] {line.rstrip()}\n\n"
+            async for chunk in _stderr_chunks(prep_process):
+                yield chunk
             await prep_process.wait()
             if prep_process.returncode != 0:
                 yield f"event: done\ndata: exit_code={prep_process.returncode}\n\n"
@@ -180,11 +190,8 @@ async def run_task(task_name: str):
             if not line:
                 break
             yield f"data: {line.decode('utf-8', errors='replace').rstrip()}\n\n"
-        stderr_data = await process.stderr.read()
-        if stderr_data:
-            for line in stderr_data.decode("utf-8", errors="replace").split("\n"):
-                if line.strip():
-                    yield f"data: [stderr] {line.rstrip()}\n\n"
+        async for chunk in _stderr_chunks(process):
+            yield chunk
         await process.wait()
         yield f"event: done\ndata: exit_code={process.returncode}\n\n"
 
@@ -198,12 +205,19 @@ def list_traces(limit: int = 10, id: str = ""):
         f = TRACE_DIR / f"{id}.json"
         if not f.exists():
             raise HTTPException(404, f"Trace 不存在: {id}")
-        return json.loads(f.read_text())
+        try:
+            return json.loads(f.read_text())
+        except (OSError, json.JSONDecodeError) as e:
+            raise HTTPException(500, f"Trace 文件损坏: {id}") from e
     if not TRACE_DIR.is_dir():
         return []
     traces = []
     for f in sorted(TRACE_DIR.glob("trace_*.json"), reverse=True)[:limit]:
-        data = json.loads(f.read_text())
+        try:
+            data = json.loads(f.read_text())
+        except (OSError, json.JSONDecodeError):
+            # 单个损坏的 trace 不应让整个列表接口 500
+            continue
         traces.append({
             "id": f.stem,
             "time": data.get("started_at", "?")[:16],

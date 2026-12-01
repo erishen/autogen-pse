@@ -115,9 +115,11 @@ Planner → Specialist → Evaluator
 PASS → "交付完成" (delivered) · BLOCKED → stop
 ```
 
-**step_buffer**: on PARTIAL only the verdict summary is passed forward to keep focus; on FAIL the context is cleared and planning restarts — preventing token blow-up. Every cycle's trace (verdict, per-agent token usage, duration, full transcript) is written to `outputs/traces/trace_*.json`.
+**step_buffer**: on PARTIAL only the verdict summary is passed forward to keep focus; on FAIL the context is cleared and planning restarts — preventing token blow-up. Every cycle's trace (verdict, per-agent token usage, duration, full transcript) is written to `outputs/traces/trace_<YYYYMMDD>_<HHMMSS>_<milliseconds>_<run_id>.json` (`run_id` is 12 hex chars, also written to the trace JSON, logs and report footer) (e.g. `trace_20261130_213407_718_196cea.json`); the path is returned by `run_task`.
 
 Tunable via env vars: `PSE_MAX_PARTIAL_RETRIES`, `PSE_MAX_FAIL_RETRIES`, `PSE_TURNS_PER_CYCLE`, `PSE_TIMEOUT`, `PSE_MODEL_STREAM`.
+
+Logging is initialized once by the entry points (`run.py`, and `web_server.py` at startup) and goes to stderr as `time level [logger] message`; set `PSE_LOG_LEVEL` (default `INFO`; `DEBUG` shows per-message detail) to control verbosity. Lines prefixed with `[run <run_id>]` map directly to a trace file and the report footer: one line for start, one per cycle (verdict, tokens, elapsed) and one summary at the end, plus a run-id-tagged traceback when a cycle raises. In DEBUG mode third-party SDKs (`httpx`, `openai`, …) stay at `WARNING`; set `PSE_LOG_HTTP=1` to see HTTP detail. The Dashboard SSE panel tags log lines `[log]` / `[warn]` / `[error]` so they no longer look like raw stderr.
 
 ## Environment Variables
 
@@ -152,7 +154,7 @@ A task is just a directory under `tasks/`. Four pieces:
 ```
 tasks/my-task/
 ├── meta.json              # { name, label, description, env_required: [...] }
-├── run.py                 # entry: read data → create_pse_team(task="my-task") → run_task(team, TASK_TEXT, verbose=...)
+├── run.py                 # entry: read data → create_pse_team(task="my-task") → result, report, trace_file = run_task(team, TASK_TEXT, verbose=...)
 ├── prepare.py             # (optional) zero-LLM data prep; run via `cli.py prepare`
 └── prompts/
     ├── planner.md         # Planner system prompt
@@ -164,7 +166,13 @@ Steps:
 
 1. **Create the directory** — `mkdir -p tasks/my-task/prompts`.
 2. **Write the three role prompts.** Only override the roles you want to differ from `demo`; `load_prompt(name, task)` falls back to the `demo` prompts for any file you omit. *(Optional: add `<role>_rules.md` to inject private rules into that role's prompt — its content replaces the `{INVESTMENT_RULES}` / `{STOP_LOSS_RULES}` placeholders when present.)*
-3. **Write `run.py`** — build the per-task prompt text (e.g. read prepared data), call `create_pse_team(task="my-task")` then `await run_task(team, task_text, verbose=True)`. The Evaluator's PASS verdict ends the loop; you can extract and persist the artifact from the trace afterwards (see `portfolio-review/run.py`).
+3. **Write `run.py`** — build the per-task prompt text (e.g. read prepared data), call `create_pse_team(task="my-task")` then:
+
+   ```python
+   result, report, trace_file = await run_task(team, task_text, verbose=True)
+   ```
+
+   `run_task` returns a **3-tuple** `(TaskResult, TokenReport, Path)`: `TaskResult.messages` holds every cycle's messages in order (all cycles, not just the last one — a later cycle can be shorter), so you can extract the artifact straight from it (see `extract_review(result.messages)` in `portfolio-review/run.py`); the third item is the trace file this run just wrote (`outputs/traces/trace_<YYYYMMDD>_<HHMMSS>_<milliseconds>_<run_id>.json` (`run_id` is 12 hex chars, also written to the trace JSON, logs and report footer)), kept for audit/replay. The Evaluator's PASS verdict ends the loop. Do not run into the trace directory and pick the newest file — concurrent runs would read each other's output.
 4. **Register in `tasks/_registry.json`** — add `"my-task": { "label": "...", "description": "...", "env_required": [...] }`. `python cli.py list` will pick it up immediately.
 
 No engine changes required.

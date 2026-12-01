@@ -1483,15 +1483,20 @@ def main():
         ),
         encoding="utf-8",
     )
+    # meta 含组合总额：只让本机当前用户可读（与 .env 同一口径）。
+    os.chmod(meta_file, 0o600)
     if "--print" in sys.argv:
         print(md)
     else:
         out.write_text(md, encoding="utf-8")
+        # prompt 含逐只持仓结构，虽已按比例脱敏，仍只让本机当前用户可读。
+        os.chmod(out, 0o600)
         # 按日期归档一份，供季度回顾用
         archive_dir.mkdir(exist_ok=True)
         # 使用 money-csv 数据的日期，而不是当前日期
         archive_file = archive_dir / f"weekly_{data_date}.md"
         archive_file.write_text(md, encoding="utf-8")
+        os.chmod(archive_file, 0o600)
         # 归档目录只保留最近 26 份周报（约半年），防止无限增长
         archived = sorted(archive_dir.glob("weekly_*.md"))
         if len(archived) > 26:

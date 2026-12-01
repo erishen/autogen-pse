@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 import re
 import sys
@@ -15,6 +16,7 @@ except ModuleNotFoundError:
 BASE = Path(__file__).parent
 sys.path.insert(0, str(BASE.parent.parent / "src"))
 from autogen_pse import (  # noqa: E402
+    configure_logging,
     create_pse_team,
     run_task,
     format_knowledge_context,
@@ -23,6 +25,8 @@ from autogen_pse import (  # noqa: E402
 )
 
 PROMPT_FILE = BASE / "output/portfolio_review_prompt.md"
+
+logger = logging.getLogger(__name__)
 
 
 def clean_ansi(text: str) -> str:
@@ -37,37 +41,69 @@ def extract_data_date(task: str) -> str:
     return ""
 
 
-def extract_review_from_trace(task: str) -> str | None:
-    """读取最新的 trace JSON，提取 Specialist 最终结论部分。"""
-    trace_dir = settings.trace_dir
-    if not trace_dir or not trace_dir.is_dir():
+# 新格式 trace_<YYYYMMDD>_<HHMMSS>_<毫秒>_<run_id>；毫秒、run_id 段可缺（旧文件）。
+_TRACE_NAME_RE = re.compile(r"trace_(\d{8})_(\d{6})(?:_(\d{3}))?(?:_([0-9a-f]{6,12}))?")
+
+
+def _trace_timestamp(trace_path: Path | None) -> str:
+    """由 trace 文件名取生成时间（形如 trace_20260101_090000_123_ab12cd.json，
+    兼容旧的 trace_{日期}_{时间}.json）；解析不出时返回空串。"""
+    if trace_path is None:
+        return ""
+    m = _TRACE_NAME_RE.search(trace_path.stem)
+    if not m:
+        return ""
+    date, clock = m.group(1), m.group(2)
+    return f"{date[:4]}-{date[4:6]}-{date[6:]} {clock[:2]}:{clock[2:4]}:{clock[4:]}"
+
+
+def _run_id_from_trace(trace_path: Path | None) -> str:
+    """由 trace 文件名取 run_id；旧文件名没有这一段则返回空串。"""
+    if trace_path is None:
+        return ""
+    m = _TRACE_NAME_RE.search(trace_path.stem)
+    return (m.group(4) or "") if m else ""
+
+
+def _source_content(msg) -> tuple[str, str]:
+    """兼容两种消息形态：run_task 返回的 TextMessage，和 trace 里的 dict。"""
+    if isinstance(msg, dict):
+        return msg.get("source", "") or "", msg.get("content", "") or ""
+    return getattr(msg, "source", "") or "", getattr(msg, "content", "") or ""
+
+
+def extract_review(messages, ts: str = "", run_id: str = "") -> str | None:
+    """从消息列表直接提取 Specialist 最终结论，**不读任何文件**。
+
+    messages 用 run_task 返回的 `TaskResult.messages`（本次运行所有轮次）即可，
+    多轮时取含「最终结论」的最长一条——与 trace 路径口径完全一致。
+    """
+    if not messages:
         return None
 
-    files = sorted(trace_dir.glob("trace_*.json"), reverse=True)
-    if not files:
-        return None
-
-    trace = json.loads(files[0].read_text())
-
-    # 收集所有 Specialist 消息，找到最后一条
     specialist_msgs = []
-    for cycle in trace.get("cycles", []):
-        for msg in cycle.get("messages", []):
-            source = msg.get("source", "")
-            content = msg.get("content", "")
-            if source != "Specialist" or not content.strip():
-                continue
-            # 只移除 AutoGen 的 DSML/xml 标签，保留 Markdown 中的 < > 字符（如「年化 < 2%」）
-            clean = re.sub(
-                r"</?\s*(tool_calls|invoke|parameter|read_file|write_file|bash|run_pytest|run_ruff)[^>]*>",
-                "",
-                content,
-            ).strip()
-            if clean:
-                specialist_msgs.append(clean)
+    for msg in messages:
+        source, content = _source_content(msg)
+        if source != "Specialist" or not content.strip():
+            continue
+        # 只移除 AutoGen 的 DSML/xml 标签，保留 Markdown 中的 < > 字符（如「年化 < 2%」）
+        clean = re.sub(
+            r"</?\s*(tool_calls|invoke|parameter|read_file|write_file|bash|run_pytest|run_ruff)[^>]*>",
+            "",
+            content,
+        ).strip()
+        if clean:
+            specialist_msgs.append(clean)
 
     if not specialist_msgs:
         return None
+
+    meta = []
+    if ts:
+        meta.append(f"报告生成时间: {ts}")
+    if run_id:
+        meta.append(f"运行 ID: {run_id}")
+    footer = f"\n\n---\n*{' · '.join(meta)}*" if meta else ""
 
     # 取 Specialist 中包含「最终结论」的最长消息（最完整版本）
     # 多个 cycle 时后轮消息可能被截断得更短，取最长而非最后
@@ -88,13 +124,9 @@ def extract_review_from_trace(task: str) -> str | None:
         # 注意：绝不按 \n---\n 截断正文。Specialist 常在「市场回顾」与「关键发现」等
         # 章节之间用标准 markdown 分隔线，按第一个 --- 截断会把完整报告砍到几百字符，
         # 被 pse-review 的 validateReview 误判成「模型抽风」。整条 Specialist 回答即为报告。
-        parts = files[0].stem.split("_")
-        ts = f"{parts[1][:4]}-{parts[1][4:6]}-{parts[1][6:]} {parts[2][:2]}:{parts[2][2:4]}:{parts[2][4:]}"
-        return f"# 投资组合诊断 — 最终结论\n\n{result}\n\n---\n*报告生成时间: {ts}*"
+        return f"# 投资组合诊断 — 最终结论\n\n{result}{footer}"
 
     # 无「最终结论」标记时，尝试从第一个核心章节开始截取
-    parts = files[0].stem.split("_")
-    ts = f"{parts[1][:4]}-{parts[1][4:6]}-{parts[1][6:]} {parts[2][:2]}:{parts[2][2:4]}:{parts[2][4:]}"
     # 尝试从五章节结构的第一个章节开始截取（越靠前越好，保留完整报告）
     for marker in [
         "### 市场回顾",
@@ -105,14 +137,50 @@ def extract_review_from_trace(task: str) -> str | None:
     ]:
         pos = last.find(marker)  # 用 find 而非 rfind，取最早出现位置
         if pos >= 0:
-            return f"# 投资组合诊断 — 最终结论\n\n{last[pos:].strip()}\n\n---\n*报告生成时间: {ts}*"
+            return f"# 投资组合诊断 — 最终结论\n\n{last[pos:].strip()}{footer}"
     # 兜底：取全文（去掉开头的分析过程，寻找第一个 ### 标题）
     first_heading = re.search(r"^###\s+", last, re.MULTILINE)
     if first_heading:
-        return f"# 投资组合诊断 — 最终结论\n\n{last[first_heading.start():].strip()}\n\n---\n*报告生成时间: {ts}*"
+        return f"# 投资组合诊断 — 最终结论\n\n{last[first_heading.start():].strip()}{footer}"
     # 最终兜底：取最后 30%
     cutoff = len(last) * 7 // 10
     return f"# 投资组合诊断 — 最终结论\n\n{last[cutoff:].strip()}"
+
+
+def extract_review_from_trace(task: str, trace_path: Path) -> str | None:
+    """从**本次**运行的 trace JSON 提取报告（trace 路径必填，不扫目录）。
+
+    保留给「只有 trace、没有 TaskResult」的场景（回放历史文件、调试）；
+    正常调用应优先用 `extract_review(result.messages)`，完全不需要读文件。
+    文件损坏（半截 JSON、无权限）时记一条日志并返回 None，不向上抛——
+    那会让一整轮已成功的分析在最后一步崩掉。
+    """
+    if trace_path is None or not trace_path.is_file():
+        return None
+    try:
+        trace = json.loads(trace_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        logger.warning("trace 不可读，跳过报告提取（%s）: %s", trace_path, e)
+        return None
+    messages = [
+        msg for cycle in trace.get("cycles", []) for msg in cycle.get("messages", [])
+    ]
+    return extract_review(
+        messages,
+        ts=_trace_timestamp(trace_path),
+        run_id=_run_id_from_trace(trace_path),
+    )
+
+
+def is_usable_review(text: str) -> bool:
+    """拦截退化输出：网关 fastpath 误命中时三角色会拿到同一句 canned reply，
+    extract_review_from_trace 仍会「成功」抽出几百字符的问候语并落盘。
+    真正的周报必须有最终结论标记 + 至少两个章节，且远长于一句问候。"""
+    if not text or len(text.strip()) < 800:
+        return False
+    if "最终结论" not in text:
+        return False
+    return len(re.findall(r"^###\s+", text, re.MULTILINE)) >= 2
 
 
 def _load_sanitize_rules() -> dict:
@@ -306,13 +374,13 @@ async def main():
     # （2026-10-24 实况：deepseek 分支因此 exit 1，连 trace 都没留下）。
     # tsm-hub 侧已修复流截断处理（补 [DONE] + 丢残行），这里仅防其他上游
     # 损坏形态；最多重试 1 次，其他异常原样抛出。
-    result = report = None
+    result = report = trace_file = None
     for attempt_no in (1, 2):
         try:
             # 默认关闭 verbose：避免把完整持仓消息打印到 stdout（容器日志若外发即泄露
             # PII）。需要调试时设 PSE_VERBOSE=1 临时开启。
             verbose = os.environ.get("PSE_VERBOSE", "") not in ("", "0", "false", "False")
-            result, report = await run_task(team, task, verbose=verbose)
+            result, report, trace_file = await run_task(team, task, verbose=verbose)
             break
         except json.JSONDecodeError as e:
             if attempt_no == 2:
@@ -320,8 +388,24 @@ async def main():
             print(f"⚠️ 上游返回损坏的 JSON 流（{e}），重试一次（第 {attempt_no}/2 次尝试）...")
     print(report.summary())
 
-    # 从 trace 提取并保存 review 文件（按模型分目录，避免不同模型输出互相覆盖）
-    review = extract_review_from_trace(task)
+    # 从 run_task 返回的最后一轮消息直接提取，**不读 trace 文件**：
+    # 没有文件这个共享介质，并发任务就不可能串台。返回值为空（旧版本 /
+    # 消息缺失）时才回退到本次 trace，且路径仍是显式传入的那一份。
+    ts = _trace_timestamp(trace_file)
+    run_id = _run_id_from_trace(trace_file)
+    review = None
+    if result is not None:
+        review = extract_review(result.messages, ts=ts, run_id=run_id)
+    if review is None:
+        logger.warning("[run %s] 消息中无可提取报告，回退读 trace: %s", run_id, trace_file)
+        review = extract_review_from_trace(task, trace_file)
+    if review and not is_usable_review(review):
+        print(
+            "⚠️ trace 中的 Specialist 输出疑似退化（长度/章节不足），未保存周报。"
+            "检查网关 fastpath 是否误命中、或上游是否返回了 canned reply。"
+        )
+        # 不打印正文片段：stdout 会进 sidecar 工具日志，避免任何持仓文字外泄。
+        review = None
     if review:
         review = sanitize_review(review)
         review = annotate_risk_label(review)
@@ -331,10 +415,16 @@ async def main():
         model_dir.mkdir(parents=True, exist_ok=True)
         review_file = model_dir / f"weekly_review_{data_date}.md"
         review_file.write_text(review, encoding="utf-8")
-        print(f"✅ Review 已保存 → {review_file}")
+        # 周报含持仓结构与调仓建议，只让本机当前用户可读。
+        os.chmod(review_file, 0o600)
+        logger.info("[run %s] 周报已保存 → %s", run_id, review_file)
+        print(f"✅ Review 已保存（run {run_id}）→ {review_file}")
     else:
-        print("⚠️ 未能从 trace 提取 review 内容（trace 可能为空）")
+        logger.warning("[run %s] 未能提取 review 内容（trace=%s）", run_id, trace_file)
+        print(f"⚠️ 未能提取 review 内容（run {run_id}，trace 可能为空）")
 
 
 if __name__ == "__main__":
+    # 入口配一次日志：否则 [run xxx] 这类 info 会被 Python 默认的 lastResort 丢弃
+    configure_logging()
     asyncio.run(main())

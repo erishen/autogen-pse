@@ -4,7 +4,6 @@ import importlib.util
 import json
 import os
 import sys
-from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -184,10 +183,117 @@ def test_build_c_class_alert():
     assert "分红Y" in result  # Y 类也处理
 
 
+# ── is_usable_review ──
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("# 投资组合诊断 — 最终结论\n\n帮你吗？", False),  # fastpath 误命中的 canned reply
+        ("## 🎯 最终结论\n" + "### 市场回顾\n" + "数据" * 500, False),  # 章节不足
+        (
+            "# 投资组合诊断 — 最终结论\n\n"
+            + "### 市场回顾\n"
+            + "数据" * 400
+            + "\n\n### 关键发现\n"
+            + "发现" * 400,
+            True,
+        ),
+    ],
+)
+def test_is_usable_review_rejects_degenerate_output(text, expected):
+    assert run_mod.is_usable_review(text) is expected
+
+
+# ── extract_review_from_trace: 只读本次运行的 trace ──
+
+
+def test_extract_uses_explicit_trace_not_latest_in_dir(tmp_path):
+    older = tmp_path / "trace_20260101_000000.json"
+    newer = tmp_path / "trace_20260102_000000.json"  # mtime 更新，内容属于别的任务
+    body_a = "## 🎯 最终结论\n\n### 市场回顾\n" + "本期内容" * 300
+    body_b = "## 🎯 最终结论\n\n### 市场回顾\n" + "别的任务" * 300
+    for p, body in ((older, body_a), (newer, body_b)):
+        p.write_text(
+            json.dumps({"cycles": [{"messages": [{"source": "Specialist", "content": body}]}]}),
+            encoding="utf-8",
+        )
+    assert "本期内容" in run_mod.extract_review_from_trace("t", older)
+    assert "别的任务" in run_mod.extract_review_from_trace("t", newer)
+
+
+def test_extract_review_from_messages_without_trace(tmp_path):
+    """回归：报告提取不该必须读 trace 文件——run_task 返回的 TaskResult.messages
+    已经带上了最后一轮消息，直接抽就行（读完文件这个共享介质本身就是串台根源）。"""
+    from autogen_agentchat.messages import TextMessage
+
+    body = "## 🎯 最终结论\n\n### 市场回顾\n" + "内容" * 500
+    messages = [TextMessage(content=body, source="Specialist")]
+
+    review = run_mod.extract_review(messages, ts="2026-01-01 09:00:00")
+
+    assert review is not None
+    assert "最终结论" in review
+    assert "报告生成时间: 2026-01-01 09:00:00" in review
+    assert list(tmp_path.iterdir()) == []  # 全程没有落到任何文件
+
+
+def test_extract_review_footer_carries_run_id():
+    """方向 4：run_id 贯穿到周报页脚，事后能从报告反查 trace 与日志。"""
+    from autogen_agentchat.messages import TextMessage
+
+    body = "## 🎯 最终结论\n\n### 市场回顾\n" + "内容" * 500
+    review = run_mod.extract_review(
+        [TextMessage(content=body, source="Specialist")],
+        ts="2026-01-01 09:00:00",
+        run_id="abc123def456",
+    )
+
+    assert review is not None
+    assert "报告生成时间: 2026-01-01 09:00:00" in review
+    assert "运行 ID: abc123def456" in review
+
+
+def test_run_id_parsed_from_trace_name():
+    from pathlib import Path
+
+    new_style = Path("trace_20260101_090000_123_abc123def456.json")
+    assert run_mod._run_id_from_trace(new_style) == "abc123def456"
+    # 旧文件名没有 run_id 段：返回空串，不把日期当 id
+    assert run_mod._run_id_from_trace(Path("trace_20260101_090000.json")) == ""
+    assert run_mod._run_id_from_trace(None) == ""
+
+
+def test_extract_review_prefers_longer_report_across_cycles():
+    """回归：消息路径必须能看见所有轮次。最后一轮的 Specialist 报告更短时，
+    仍应取前一轮更完整的版本（与 trace 路径口径一致）。"""
+    from autogen_agentchat.messages import TextMessage
+
+    long_body = "## 🎯 最终结论\n\n### 市场回顾\n" + "长内容" * 400
+    short_body = "## 🎯 最终结论\n\n### 市场回顾\n精简版"
+    messages = [
+        TextMessage(content=long_body, source="Specialist"),
+        TextMessage(content=short_body, source="Specialist"),
+    ]
+
+    review = run_mod.extract_review(messages)
+
+    assert review is not None
+    assert "长内容" in review
+    assert len(review) > len(short_body)
+
+
+def test_extract_survives_truncated_trace(tmp_path):
+    """回归：半截 JSON（写入时进程被杀 / 磁盘满）不能让报告提取抛异常——
+    那会让一整轮已成功的分析在最后一步崩掉。"""
+    broken = tmp_path / "trace_20260101_090000_123_ab12cd.json"
+    broken.write_text('{"cycles": [{"messages": [{"source": "Specialist",', encoding="utf-8")
+    assert run_mod.extract_review_from_trace("t", broken) is None
+
+
 # ── extract_review_from_trace ──
 
 
-@pytest.mark.skip(reason="extract_review_from_trace uses settings.trace_dir (property), needs refactor")
 @pytest.mark.parametrize(
     "specialist_content,should_find",
     [
@@ -209,16 +315,12 @@ def test_extract_format_compatibility(specialist_content, should_find, tmp_path)
             {"messages": [{"source": "Specialist", "content": specialist_content}]}
         ],
     }
-    trace_dir = tmp_path / "traces"
-    trace_dir.mkdir()
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    trace_file = trace_dir / f"trace_{ts}.json"
-    trace_file.write_text(json.dumps(trace_data, ensure_ascii=False))
+    trace_file = tmp_path / "trace_20260101_090000_123_ab12cd.json"
+    trace_file.write_text(json.dumps(trace_data, ensure_ascii=False), encoding="utf-8")
 
-    with patch.object(run_mod, "TRACE_DIR", trace_dir):
-        result = run_mod.extract_review_from_trace("test-task")
-        assert result is not None
-        if should_find == "fallback":
-            assert "投资组合诊断" in result
-        else:
-            assert any(kw in result for kw in ["最终结论", "关键发现", "建议操作"])
+    result = run_mod.extract_review_from_trace("test-task", trace_file)
+    assert result is not None
+    if should_find == "fallback":
+        assert "投资组合诊断" in result
+    else:
+        assert any(kw in result for kw in ["最终结论", "关键发现", "建议操作"])

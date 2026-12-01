@@ -1,10 +1,13 @@
 """RoundRobinGroupChat 编排层 — 含循环控制、执行 Trace 和 Token 统计。"""
 
+import contextlib
 import json
 import logging
 import os
 import re
+import tempfile
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Sequence
@@ -318,6 +321,17 @@ class CycleResult:
 _REASON_RE = re.compile(r"原因码\**\s*[：:]\s*(\w+)", re.IGNORECASE)
 
 
+def _complete_specialist_report(content: str) -> bool:
+    """推理模型有时让 Evaluator 只发工具调用、不发文本判决，但 Specialist
+    已经交付了结构完整的报告。此时 verdict 不该记成 TIMEOUT（trace 与
+    sidecar 都会误判为「没出报告」），按交付成功记，并标注原因码。"""
+    if not isinstance(content, str) or len(content.strip()) < 800:
+        return False
+    if "最终结论" not in content:
+        return False
+    return len(re.findall(r"^###\s+", content, re.MULTILINE)) >= 2
+
+
 def _detect_outcome(messages: list) -> tuple[str, str, str]:
     """从消息列表中检测判决结果，返回 (outcome, reason_code, summary)。
 
@@ -344,6 +358,15 @@ def _detect_outcome(messages: list) -> tuple[str, str, str]:
                 return "BLOCKED", "UNKNOWN", content[:2000]
             if not last_text:
                 last_text = content[:2000]
+
+    # Evaluator 没有留下文本判决（常见于推理模型只发工具调用）时，
+    # Specialist 的结构完整报告本身就是可交付成果。
+    for msg in reversed(messages):
+        if isinstance(msg, TextMessage) and msg.source == "Specialist":
+            content = msg.content
+            if _complete_specialist_report(content):
+                return "PASS", "SPECIALIST_DELIVERY", content[:2000]
+
     return "TIMEOUT", "UNKNOWN", last_text
 
 
@@ -414,11 +437,31 @@ async def _run_one_cycle(
     return CycleResult(outcome, summary, tracker.report, chat_log, reason=reason)
 
 
+def _task_brief(task: str, limit: int = 80) -> str:
+    """取任务里第一行正文（跳过空行、Markdown 标题和分隔线）。
+
+    portfolio-review 把整份提示词当 task 传入，首行固定是 `# 投资周报分析`，
+    直接取首行会让每次运行的开始日志完全一样；正文首行带数据截止日期。
+    """
+    for line in task.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or set(s) <= {"-", "*", "=", "_"}:
+            continue
+        return s[:limit]
+    return ""
+
+
 async def run_task(
     team: RoundRobinGroupChat,
     task: str,
     verbose: bool = False,
-) -> tuple[TaskResult, TokenReport]:
+) -> tuple[TaskResult, TokenReport, Path]:
+    """跑完一轮任务，返回 (TaskResult, TokenReport, trace 路径)。
+
+    trace 路径随返回值显式交给调用方：下游必须按「本次运行」的文件提取报告，
+    不能取目录里 mtime 最新的 trace——demo / web_server / 后台任务并发时
+    会互相串台，把别人的 Specialist 输出当成本期周报落盘。
+    """
     traces = []
     all_reports = []
     partial_count = 0
@@ -426,6 +469,10 @@ async def run_task(
     last_verdict = ""
     cycle = 0
     started_at = datetime.now().isoformat()
+    # 本次运行的唯一标识：同时出现在 trace 文件名、trace JSON、日志和
+    # 周报页脚，四者能直接对上同一次运行（事后排查不再靠“大概那个时间点”）。
+    run_id = uuid.uuid4().hex[:12]
+    logger.info("[run %s] 开始任务：%s", run_id, _task_brief(task) or "(空任务)")
 
     current_task = task
 
@@ -437,7 +484,17 @@ async def run_task(
             print(f"  🔄 第 {cycle} 次循环")
             print(f"{'─' * 60}")
 
-        result = await _run_one_cycle(team, current_task, verbose)
+        cycle_started = time.monotonic()
+        try:
+            result = await _run_one_cycle(team, current_task, verbose)
+        except Exception:
+            # 循环抛错时 trace 不会落盘，日志是唯一的现场：带上轮次与 run_id，
+            # 才能区分“第 1 轮就崩”和“跑到第 4 轮才崩”。
+            logger.exception(
+                "[run %s] 第 %d 轮执行异常，终止（trace 未写出）", run_id, cycle
+            )
+            raise
+        cycle_elapsed = time.monotonic() - cycle_started
         cycle_end = datetime.now().isoformat()
         last_verdict = result.outcome
         all_reports.append(result.report)
@@ -453,6 +510,15 @@ async def run_task(
             "messages": result.messages,
         }
         traces.append(trace_entry)
+        logger.info(
+            "[run %s] 第 %d 轮：%s（%s，%d tokens，%.1fs）",
+            run_id,
+            cycle,
+            result.outcome,
+            (result.reason or "-")[:60],
+            result.report.total_prompt + result.report.total_completion,
+            cycle_elapsed,
+        )
 
         if result.outcome == "PASS":
             if verbose:
@@ -511,35 +577,79 @@ async def run_task(
             existing.prompt_tokens += stats.prompt_tokens
             existing.completion_tokens += stats.completion_tokens
 
-    trace_file = _write_trace(started_at, last_verdict, cycle, traces, merged, task)
+    trace_file = _write_trace(
+        started_at, last_verdict, cycle, traces, merged, task, run_id=run_id
+    )
+    logger.info(
+        "[run %s] 结束：%s（%d 轮，%d tokens），trace=%s",
+        run_id,
+        last_verdict,
+        cycle,
+        merged.total_prompt + merged.total_completion,
+        trace_file,
+    )
     if verbose:
         print(f"\n📋 执行 Trace → {trace_file}")
 
     _cleanup_old_traces()
 
+    # 把**所有轮次**的消息按顺序放进 TaskResult：调用方可以直接从返回值提取
+    # 报告，不必再读 trace 文件（读文件是并发串台的根源）。必须是全部轮次而
+    # 不是最后一轮——PARTIAL / FAIL 会继续下一轮，最后交付的那轮可能比前一轮
+    # 短，只看最后一轮会让周报比以前短一截。trace 里存的是 dict，而 TaskResult
+    # 是 pydantic 模型、只接受真实消息对象，这里再转回 TextMessage。
+    all_messages = [
+        TextMessage(content=m["content"], source=m["source"])
+        for t in traces
+        for m in t["messages"]
+    ]
+
     return (
         TaskResult(
-            messages=[],
+            messages=all_messages,
             stop_reason=f"Evaluator 最终判决: {last_verdict}（{cycle}次循环）",
         ),
         merged,
+        trace_file,
     )
 
 
 def _cleanup_old_traces() -> None:
-    """清理 7 天前的 trace 文件，并保留最新 40 个（防止单日多次运行撑爆目录）。"""
+    """清理 7 天前的 trace 文件，并保留最新 40 个（防止单日多次运行撑爆目录）。
+
+    同时清掉进程被杀 / 磁盘满时残留的 `.trace_*.tmp`（原子写的临时文件，
+    不会走到 os.replace，只扫 `trace_*.json` 是看不到它们的）。
+    """
     cutoff = time.time() - 7 * 86400
     MAX_TRACES_KEEP = 40
+    # 正常临时文件只存活到 fsync + replace，几秒钟内；超过 1 小时的一定是
+    # 残留。留 1 小时窗口，避免删掉并发运行正在写的临时文件。
+    TMP_MAX_AGE = 3600
     trace_dir = TRACE_DIR
     if not trace_dir.exists():
         return
-    candidates = sorted(trace_dir.glob("trace_*.json"), key=lambda f: f.stat().st_mtime)
+
+    for f in trace_dir.glob(".trace_*.tmp"):
+        try:
+            if f.stat().st_mtime < time.time() - TMP_MAX_AGE:
+                f.unlink()
+        except OSError:
+            pass
+
+    # 一次遍历就拿到 (mtime, path)：原实现先按 st_mtime 排序、再逐个重扫 stat，
+    # 并发清理时 glob 出来的文件可能在两次 stat 之间消失，FileNotFoundError
+    # 会从这个清理函数抛出去，把一轮 trace 已写完、报告已提取的运行打挂。
+    statted = []
+    for f in trace_dir.glob("trace_*.json"):
+        try:
+            statted.append((f.stat().st_mtime, f))
+        except OSError:
+            continue  # 已被另一个进程删掉，跳过
+    statted.sort()
+    candidates = [f for _mtime, f in statted]
     # 双条件都满足才删：超过 7 天，且不在最新 40 个名单内
-    stale = [
-        f
-        for f in candidates
-        if f.stat().st_mtime < cutoff and f not in candidates[-MAX_TRACES_KEEP:]
-    ]
+    protected = set(candidates[-MAX_TRACES_KEEP:])
+    stale = [f for mtime, f in statted if mtime < cutoff and f not in protected]
     for f in stale:
         try:
             f.unlink()
@@ -554,8 +664,12 @@ def _write_trace(
     traces: list,
     report: TokenReport,
     task: str,
+    run_id: str | None = None,
 ) -> Path:
     TRACE_DIR.mkdir(parents=True, exist_ok=True)
+    # 未显式传入时自己生成：独立调用 _write_trace（测试 / 回放）也能得到
+    # 文件名与 JSON 里一致的 run_id。
+    run_id = run_id or uuid.uuid4().hex[:12]
 
     total_prompt = sum(r["token"]["total_prompt"] for r in traces if "token" in r)
     total_completion = sum(
@@ -563,6 +677,7 @@ def _write_trace(
     )
 
     trace_data = {
+        "run_id": run_id,
         "started_at": started_at,
         "ended_at": datetime.now().isoformat(),
         "verdict": verdict,
@@ -574,9 +689,30 @@ def _write_trace(
         "task": task[:500],
     }
 
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    trace_file = TRACE_DIR / f"trace_{ts}.json"
-    trace_file.write_text(json.dumps(trace_data, ensure_ascii=False, indent=2))
+    # 文件名精确到毫秒并带 run_id：同名 trace 互相覆盖会让并发运行的报告串台
+    # （只到秒时同秒两次运行必然撞名）。run_id 同时写进 trace JSON、日志和
+    # 周报页脚，三处能直接串起来定位同一次运行。
+    now = datetime.now()
+    ts = now.strftime("%Y%m%d_%H%M%S")
+    ms = f"{now.microsecond // 1000:03d}"
+    trace_file = TRACE_DIR / f"trace_{ts}_{ms}_{run_id}.json"
+
+    # 原子写：先写同目录临时文件，chmod 后再 os.replace 换名。直接 write_text
+    # 一旦进程被杀 / 磁盘满，目录里会留下半截 JSON，下游读到会直接
+    # JSONDecodeError，把整轮报告白白丢掉。
+    fd, tmp_name = tempfile.mkstemp(dir=TRACE_DIR, prefix=".trace_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(trace_data, ensure_ascii=False, indent=2))
+            fh.flush()
+            os.fsync(fh.fileno())
+        # trace 的 cycles.messages 含完整任务 prompt（持仓结构）；等同业务数据。
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, trace_file)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
     return trace_file
 
 

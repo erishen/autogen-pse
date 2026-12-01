@@ -72,12 +72,18 @@ def cmd_trace(_n: int = 5):
         return
     print(f"最近 {min(len(files), _n)} 次执行:\n")
     for f in files[:_n]:
-        data = json.loads(f.read_text())
+        try:
+            data = json.loads(f.read_text())
+        except (OSError, json.JSONDecodeError):
+            # 一个半截/损坏的 trace 不该让整个列表命令崩掉
+            print(f"  {f.stem}  [trace 损坏，跳过]")
+            continue
         t = data.get("started_at", "?")[:16]
         v = data.get("verdict", "?")
         cyc = data.get("total_cycles", "?")
         tokens = data.get("total_tokens", 0)
-        print(f"  {f.stem}  [{t}]  {v}  {cyc}轮  {tokens} tokens")
+        rid = data.get("run_id", "?")
+        print(f"  {f.stem}  [run {rid}]  [{t}]  {v}  {cyc}轮  {tokens} tokens")
 
 
 def main():

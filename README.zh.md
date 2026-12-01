@@ -115,9 +115,11 @@ Planner → Specialist → Evaluator
 PASS → "交付完成"  ·  BLOCKED → 停止
 ```
 
-**step_buffer**：PARTIAL 只传判决摘要保持焦点；FAIL 清空上下文重新 plan，避免 token 失控。每轮循环的详细 Trace（判决、各 Agent Token 消耗、耗时、完整对话）写入 `outputs/traces/trace_*.json`。
+**step_buffer**：PARTIAL 只传判决摘要保持焦点；FAIL 清空上下文重新 plan，避免 token 失控。每轮循环的详细 Trace（判决、各 Agent Token 消耗、耗时、完整对话）写入 `outputs/traces/trace_<年月日>_<时分秒>_<毫秒>_<run_id>.json`（`run_id` 为 12 位 hex，同时写入 trace JSON、日志和周报页脚）（如 `trace_20261130_213407_718_196cea.json`），路径由 `run_task` 返回。
 
 可通过环境变量调节：`PSE_MAX_PARTIAL_RETRIES`、`PSE_MAX_FAIL_RETRIES`、`PSE_TURNS_PER_CYCLE`、`PSE_TIMEOUT`、`PSE_MODEL_STREAM`。
+
+日志由入口（`run.py` / `web_server.py` 启动时）统一初始化，输出到 stderr，格式为「时间 级别 [logger 名] 消息」；级别用 `PSE_LOG_LEVEL` 控制（默认 `INFO`，设为 `DEBUG` 可看到逐条消息详情）。带 `[run <run_id>]` 前缀的日志可直接对应 trace 文件与周报页脚：开始任务、每轮判决（含 token 与耗时）、结束汇总各一行，循环抛错时另有带轮次的 traceback。DEBUG 档默认把 `httpx` / `openai` 等第三方 SDK 压到 `WARNING`，需要看 HTTP 细节时设 `PSE_LOG_HTTP=1`。Web Dashboard 的 SSE 面板会给日志行打 `[log]` / `[warn]` / `[error]` 标签，与普通 stderr 区分。
 
 ## 环境变量
 
@@ -152,7 +154,7 @@ PASS → "交付完成"  ·  BLOCKED → 停止
 ```
 tasks/my-task/
 ├── meta.json              # { name, label, description, env_required: [...] }
-├── run.py                 # 入口：读数据 → create_pse_team(task="my-task") → run_task(team, TASK_TEXT, verbose=...)
+├── run.py                 # 入口：读数据 → create_pse_team(task="my-task") → result, report, trace_file = run_task(team, TASK_TEXT, verbose=...)
 ├── prepare.py             # （可选）零 LLM 数据准备；通过 `cli.py prepare` 运行
 └── prompts/
     ├── planner.md         # Planner 系统提示词
@@ -164,7 +166,13 @@ tasks/my-task/
 
 1. **建目录** —— `mkdir -p tasks/my-task/prompts`。
 2. **写三个角色提示词。** 只覆盖想和 `demo` 不同的角色即可；`load_prompt(name, task)` 会回退到 `demo` 的提示词补全你省略的文件。*(可选：加 `<role>_rules.md` 注入私有规则 —— 其内容会替换提示词中的 `{INVESTMENT_RULES}` / `{STOP_LOSS_RULES}` 占位符。)*
-3. **写 `run.py`** —— 组装任务文本（例如读准备好的数据），调用 `create_pse_team(task="my-task")`，再 `await run_task(team, task_text, verbose=True)`。Evaluator 判 PASS 即结束循环；之后可从 trace 提取并落盘产物（参照 `portfolio-review/run.py`）。
+3. **写 `run.py`** —— 组装任务文本（例如读准备好的数据），调用 `create_pse_team(task="my-task")`，再：
+
+   ```python
+   result, report, trace_file = await run_task(team, task_text, verbose=True)
+   ```
+
+   `run_task` 返回**三元组** `(TaskResult, TokenReport, Path)`：`TaskResult.messages` 按顺序带着本次运行**所有轮次**的消息（不是只有最后一轮——后一轮的输出可能更短），可以直接从中提取产物（参照 `portfolio-review/run.py` 的 `extract_review(result.messages)`）；第三项是本次运行刚写出的 trace 文件（`outputs/traces/trace_<年月日>_<时分秒>_<毫秒>_<run_id>.json`（`run_id` 为 12 位 hex，同时写入 trace JSON、日志和周报页脚）），留给审计 / 回放用。Evaluator 判 PASS 即结束循环。不要自己去 trace 目录取最新文件——并发运行时会读到别人的输出。
 4. **在 `tasks/_registry.json` 注册** —— 加入 `"my-task": { "label": "...", "description": "...", "env_required": [...] }`。`python cli.py list` 立即可见。
 
 无需改动引擎。

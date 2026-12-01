@@ -98,13 +98,13 @@ tasks/<task-name>/
             ├─ PASS     → 交付完成，退出循环
             ├─ PARTIAL  → 记录次数，≤3 次则带判决摘要重试，>3 次自动 BLOCKED
             ├─ FAIL     → 记录次数，≤2 次则清空上下文重新 plan，>2 次自动 BLOCKED
-            └─ TIMEOUT  → 达到 max_turns=20，退出
+            └─ TIMEOUT  → 本轮发言数达到 TURNS_PER_CYCLE（默认 9），退出
 ```
 
 **关键参数：**
-- `TURNS_PER_CYCLE = 20` — 每轮最大发言次数
-- `MAX_PARTIAL_RETRIES = 3` — PARTIAL 最大重试次数
-- `MAX_FAIL_RETRIES = 2` — FAIL 最大重试次数
+- `TURNS_PER_CYCLE = int(os.getenv("PSE_TURNS_PER_CYCLE", "9"))` — 每轮最大发言次数（RoundRobinGroupChat 的 `max_turns`），默认 9，可用 `PSE_TURNS_PER_CYCLE` 覆盖
+- `MAX_PARTIAL_RETRIES = int(os.getenv("PSE_MAX_PARTIAL_RETRIES", "3"))` — PARTIAL 最大重试次数，默认 3
+- `MAX_FAIL_RETRIES = int(os.getenv("PSE_MAX_FAIL_RETRIES", "2"))` — FAIL 最大重试次数，默认 2
 
 **Speaker 顺序：** `[Planner, Specialist, Evaluator]`（RoundRobinGroupChat）
 
@@ -114,7 +114,7 @@ tasks/<task-name>/
 
 - **循环控制**：参考 agentic-souls 的 plan→execute→evaluate 循环模式，支持多轮迭代修正
 - **Step buffer**：PARTIAL 时只传判决摘要避免 token 膨胀；FAIL 时清空上下文重新 plan
-- **执行跟踪**：每轮循环的完整 Trace（判决、Token 消耗、耗时、对话记录）写入 `outputs/traces/trace_*.json`
+- **执行跟踪**：每轮循环的完整 Trace（判决、Token 消耗、耗时、对话记录）写入 `outputs/traces/trace_<年月日>_<时分秒>_<毫秒>_<随机>.json`，路径由 `run_task` 返回值交给调用方
 - **Token 统计**：按 Agent 统计输入/输出 Token 数，预估费用
 
 ### 5. 提示词系统 (prompts.py)
@@ -215,7 +215,16 @@ Agent 首次发言时通过两条命令获取最新市场数据：
 
 ### 9. 执行跟踪 (Trace)
 
-每次 PSE 执行生成一个 JSON trace 文件 `outputs/traces/trace_YYYYMMDD_HHMMSS.json`：
+每次 PSE 执行生成一个 JSON trace 文件，命名为 `outputs/traces/trace_<YYYYMMDD>_<HHMMSS>_<毫秒>_<run_id>.json`（如 `trace_20261130_213407_718_196cea8f3b21.json`），`run_id` 是 12 位十六进制，同时写进 trace JSON 的顶层 `run_id` 字段、`logger` 的运行起止/保存日志，以及周报页脚——四处能直接对上同一次运行。毫秒段 + `run_id` 是为了避免同一秒内两次运行（或并发任务）互相覆盖；写入走「同目录临时文件 + `os.replace`」的原子替换，进程中途被杀也不会留下半截 JSON（`cli.py trace` 与 `/api/traces` 对损坏文件会跳过而不是整体报错）。
+
+`run_task()` 把这个路径作为返回值的第三项显式交给调用方：
+
+```python
+result, report, trace_file = await run_task(team, task_text, verbose=True)
+# 旧签名 (result, report) 已不再适用
+```
+
+下游一律读 `trace_file` 这一份，不要再扫 trace 目录取最新文件——并发时会把别人的 Specialist 输出当成自己的产物。
 
 ```json
 {
@@ -237,12 +246,18 @@ Agent 首次发言时通过两条命令获取最新市场数据：
 
 #### 周报提取
 
-`run.py` 的 `extract_review_from_trace()` 函数从 trace 中提取最终结论：
+报告提取不依赖文件：`run_task` 返回的 `TaskResult.messages` 已带上**本次运行所有轮次**的消息，`run.py` 直接调 `extract_review(result.messages, ts=...)` 就能拿到周报——没有共享文件这个介质，并发任务就不可能串台。trace 现在退化为审计 / 回放用途。
 
-1. 回溯所有 Specialist 消息，找到包含 `## 🎯 最终结论`（行首正则）的那条
-2. 提取该标题后的全部内容
-3. 在 `---` 边界处截断，移除验收清单等附加内容
-4. 保存到 `output/weekly_review_YYYYMMDD.md`
+必须是所有轮次而不是最后一轮：PARTIAL / FAIL 会继续下一轮，最后交付的那轮 Specialist 输出可能比前一轮短；只看最后一轮会让周报比过去（扫全部 cycle 取最长）短一截。
+
+只有「手里只有 trace、没有 `TaskResult`」的场景（回放历史文件、调试）才用 `extract_review_from_trace(task, trace_file)`：`trace_file` 是**必填参数**，只能传 `run_task` 的第三个返回值，函数内部没有「取目录里最新文件」的回退；文件缺失或损坏（半截 JSON）时返回 `None` 而不抛异常，避免一整轮已成功的分析在最后一步崩掉：
+
+1. 从传入的消息中汇集 Specialist 消息（消息路径与 trace 路径都是全部轮次；先剥掉 AutoGen 的 DSML/xml 工具标签，保留 Markdown 里的 `<` `>` 字符）
+2. 在含 `## 🎯 最终结论`（行首正则）的消息中取**最长**的一条（多轮时后轮可能更短）；都没有则退回最后一条 Specialist 消息
+3. 从该 `## 🎯 最终结论` 标题起取到消息末尾，**整条 Specialist 回答即为报告，不按 `---` 分割线截断**——模型常在「市场回顾」「关键发现」之间用标准 markdown 分隔线，按 `---` 截会把完整报告砍到几百字符。没有该标题时依次尝试从最早出现的 `### 市场回顾 / 关键发现 / 建议操作 / 下周执行计划 / 整体评估` 起截，再退回第一个 `### ` 标题，最后兜底取尾部 30%
+4. 加上 `# 投资组合诊断 — 最终结论` 标题与「报告生成时间 · 运行 ID」页脚（时间与 `run_id` 都取自 trace 文件名），消息路径则从 `run_task` 收到的 `ts` / `run_id` 传入
+5. 经 `is_usable_review()` 拦截退化输出（不足 800 字符 / 少于两个 `###` 章节则丢弃），再依次 `sanitize_review()` → `annotate_risk_label()` → `backfill_amounts()`（隐私模式下回填 `[[AMT:x]]` 占位符）
+6. 保存到 `output/<模型名>/weekly_review_YYYYMMDD.md`（按模型分目录，文件权限 0600）
 
 ---
 
