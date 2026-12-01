@@ -198,15 +198,30 @@ async def run_task(task_name: str):
     return StreamingResponse(stream(), media_type="text/event-stream")
 
 
+def _trace_file(trace_id: str) -> Path:
+    """把 `?id=` 解析成 trace 目录内的文件；越界一律 404。
+
+    原来直接拼 `{TRACE_DIR}/{id}.json`，`id=../../xxx` 就能读到项目外任意
+    JSON——trace 里含完整持仓，等于一个任意文件读取。这里只接受单段文件名
+    （绝对路径、`..`、路径分隔符都拒），最后再 resolve 一次并确认父目录就是
+    trace 目录，避免符号链接把读取带到目录外。
+    """
+    if not trace_id or Path(trace_id).name != trace_id or trace_id in (".", ".."):
+        raise HTTPException(404, f"Trace 不存在: {trace_id}")
+    base = TRACE_DIR.resolve()
+    f = (base / f"{trace_id}.json").resolve()
+    if f.parent != base or not f.is_file():
+        raise HTTPException(404, f"Trace 不存在: {trace_id}")
+    return f
+
+
 @app.get("/api/traces")
 def list_traces(limit: int = 10, id: str = ""):
     """列表或单条 trace 详情。传 ?id=xxx 返回单条，否则返回列表。"""
     if id:
-        f = TRACE_DIR / f"{id}.json"
-        if not f.exists():
-            raise HTTPException(404, f"Trace 不存在: {id}")
+        f = _trace_file(id)
         try:
-            return json.loads(f.read_text())
+            return json.loads(f.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as e:
             raise HTTPException(500, f"Trace 文件损坏: {id}") from e
     if not TRACE_DIR.is_dir():
