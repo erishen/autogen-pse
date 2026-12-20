@@ -90,20 +90,85 @@ def test_fed_section_separates_effr_from_target_rate():
 
 
 def test_market_notes_use_correct_fed_wording():
-    """注记不得再出现「目标利率 3.88%」「升至 3.88%」这类错误表述。
+    """注记须反映最新议息，且不得把 EFFR 单点当「目标利率」。
 
     market-notes.md 是 gitignored 的本地私有注记，公开 clone 里没有属合法状态，
     此时跳过；代码级口径纪律由 test_fed_section_separates_effr_from_target_rate
-    钉死，不依赖私有文件。
+    钉死，不依赖私有文件。断言针对「不变量」而非某个具体数字，注记随议息更新仍应通过。
     """
     notes_path = TASK_DIR / "market-notes.md"
     if not notes_path.exists():
         return  # 干净 clone：私有注记缺席，跳过
     notes = notes_path.read_text(encoding="utf-8")
-    assert "3.75%–4.00%" in notes
+    # 目标区间与 EFFR 必须分开、且区间是当前生效值（2026-12-09 FOMC 后为 4.00%–4.25%）
     assert "目标利率" in notes and "区间" in notes
     assert "EFFR" in notes
-    assert "市场预期" in notes and "非既成事实" in notes
-    # 纠偏短语必须在（错误说法只应作为「❌ 历史周报写错」的反例出现）
-    assert "不是目标利率" in notes
-    assert "不等于目标利率" in notes or "不等于目标利率本身" in notes
+    assert "4.00%–4.25%" in notes, "注记应反映最新生效的目标区间"
+    # 纠偏短语：明确 EFFR≠目标利率
+    assert ("不等于目标利率" in notes) or ("不是目标利率" in notes)
+    # 不得出现把某个 EFFR 单点当作「目标利率」的错误句式（历史 bug 的回归护栏）
+    assert "目标利率 3.88" not in notes and "目标利率 4.14" not in notes and "升至 3.88" not in notes
+    # 生效段必须声明最新目标区间；旧区间只允许作为「自 X 抬升」的历史来源出现
+    assert "政策目标利率：区间 4.00%–4.25%" in notes or "目标区间仍为 4.00%–4.25%" in notes
+
+
+def test_fed_section_warns_when_stale(tmp_path, monkeypatch):
+    """治本回归：market_env.json 的 fed_funds_rate 被标 stale（或 captured_at 过旧）时，
+    注入段必须显式告警、禁止把过期值当现值，而不是静默注入。"""
+    import json as _json
+
+    p = _load_prepare()
+    d = tmp_path / "asset_lens" / "data"
+    d.mkdir(parents=True)
+    (d / "market_env.json").write_text(
+        _json.dumps(
+            {
+                "updated_at": "2026-12-20",
+                "indicators": {
+                    "fed_funds_rate": {
+                        "value": 3.88,
+                        "auto": True,
+                        "source": "FRED EFFR（2026-10-28 自动抓取）",
+                        "stale": True,
+                        "captured_at": "2026-10-28",
+                    }
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(p, "ASSET_LENS", tmp_path)
+    sec = p.build_fed_autofetch_section()
+    assert sec and "🚨" in sec and "过期" in sec, "stale 时必须给出过期告警"
+    assert "禁止" in sec or "以「人工市场注记」" in sec or "本注记" in sec
+
+
+def test_fed_section_no_warning_when_fresh(tmp_path, monkeypatch):
+    """captured_at 较新（未过期）时不应误报过期告警。"""
+    import json as _json
+
+    p = _load_prepare()
+    d = tmp_path / "asset_lens" / "data"
+    d.mkdir(parents=True)
+    (d / "market_env.json").write_text(
+        _json.dumps(
+            {
+                "updated_at": "2026-12-20",
+                "indicators": {
+                    "fed_funds_rate": {
+                        "value": 4.14,
+                        "auto": True,
+                        "source": "FRED EFFR（2026-12-10 自动抓取）",
+                        "captured_at": "2026-12-10",
+                    }
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(p, "ASSET_LENS", tmp_path)
+    sec = p.build_fed_autofetch_section()
+    assert sec and "🚨" not in sec, "新鲜抓取不应有过期告警"
+    assert "4.14" in sec

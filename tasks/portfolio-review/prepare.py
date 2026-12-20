@@ -1247,9 +1247,39 @@ def build_fed_autofetch_section() -> str:
             return ""
         updated = env.get("updated_at", "unknown")
         source = ind.get("source", "")
-        return f"""## 联邦基金利率（自动抓取，优先于 CSV 手工列）
+        captured = str(ind.get("captured_at", "") or "")
+        is_stale = bool(ind.get("stale"))
+        stale_age = ind.get("stale_age_days")
+        # 若抓取端没写 captured_at，从 source 括号里的日期回退解析（YYYY-MM-DD 自动抓取）
+        if not captured:
+            m = re.search(r"(\d{4}-\d{2}-\d{2})", source)
+            if m:
+                captured = m.group(1)
+        # 双保险：即使抓取端没标 stale，但 captured_at 距今 >45 天也视为过期
+        if not is_stale and captured:
+            try:
+                age = (datetime.now() - datetime.strptime(captured, "%Y-%m-%d")).days
+                if age > 45:
+                    is_stale = True
+                    stale_age = stale_age or age
+            except ValueError:
+                pass
 
-- 自动抓取值：**{val}%**（asset-lens 抓取源：{source}，数据更新于 {updated}）
+        # 过期头注（醒目、置顶，让模型知道这个数不能当现值用）
+        if is_stale:
+            age_txt = f"{stale_age} 天" if stale_age else "较久"
+            header = (
+                f"> 🚨 **抓取已过期**：以下 EFFR 值 {val}% 上次成功抓取于 **{captured or '未知'}**"
+                f"（距今约 {age_txt}），**期间可能已发生 FOMC 议息**——"
+                f"**禁止**把它当作本周现值使用；请以「人工市场注记」段的目标区间为准，"
+                f"若注记也缺，只能表述为「上次抓取（{captured or '?'}）EFFR={val}%，最新 EFFR 以 FOMC 决议为准」。\n\n"
+            )
+        else:
+            header = ""
+
+        return header + f"""## 联邦基金利率（自动抓取，优先于 CSV 手工列）
+
+- 自动抓取值：**{val}%**（asset-lens 抓取源：{source}，数据更新于 {updated}{f"，本次抓取于 {captured}" if captured else ""}）
 - ⚠️ **口径纪律（务必遵守，历史周报在此出错）**：该 {val}% 是**有效联邦基金利率 EFFR**
   （日度市场成交利率），**不是 FOMC 政策目标利率**。政策目标利率是一个**区间**
   （如 3.75%–4.00%），与 EFFR 单点数值不同，二者不可混用、不可相互替代。
