@@ -23,6 +23,13 @@ if not ASSET_LENS_DIR or not MONEY_CSV_DIR:
 _project_root = BASE.parent.parent
 ASSET_LENS = (_project_root / ASSET_LENS_DIR).resolve() if not Path(ASSET_LENS_DIR).is_absolute() else Path(ASSET_LENS_DIR)
 CSV_DIR = (_project_root / MONEY_CSV_DIR).resolve() if not Path(MONEY_CSV_DIR).is_absolute() else Path(MONEY_CSV_DIR)
+# 基金层风控（quant/stock-algo-lume，本地）。可选：.env 的 LUME_DIR 优先；缺省按 monorepo 相对位置找。
+# 不设必填校验——干净 clone / 没有 lume 时周报照出，只在 prompt 里声明「基金层风控缺失」。
+LUME_DIR = os.getenv("LUME_DIR", "")
+if LUME_DIR:
+    LUME = (_project_root / LUME_DIR).resolve() if not Path(LUME_DIR).is_absolute() else Path(LUME_DIR)
+else:
+    LUME = (_project_root.parent.parent / "quant" / "stock-algo-lume").resolve()
 
 _MARKET_INDICES = os.getenv("MARKET_INDICES")
 if not _MARKET_INDICES:
@@ -1225,6 +1232,176 @@ def build_strategy_principles() -> str:
 # ── 主入口 ──
 
 
+def _lume_digest(lume_dir: Path = None) -> tuple[dict, str]:
+    """读 lume 的 www/fund_weekly.json（由 `make fund-weekly` / fund_weekly.py 生成）。
+
+    返回 (digest, error)。digest 只含百分比与无量纲倍数，不含金额（金额只在 lume 本机
+    参与「日 1σ ÷ 单日容忍度」的比值），因此不需要走 PSE_REDACT_AMOUNTS。
+    """
+    root = Path(lume_dir) if lume_dir is not None else LUME
+    path = root / "www" / "fund_weekly.json"
+    if not path.is_file():
+        return {}, f"未找到 lume 基金风控摘要（{path}）"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:  # noqa: BLE001
+        return {}, f"lume 基金风控摘要无法解析（{path}）：{e}"
+    if not isinstance(data, dict) or not data.get("gauges") or not data.get("actions"):
+        return {}, f"lume 基金风控摘要结构不完整（{path}）"
+    return data, ""
+
+
+_STATUS_ZH = {"triggered": "触发", "conditional_only": "条件触发", "ok": "未触发", "no_data": "缺数据"}
+
+
+def _fmt_num(x, suffix="") -> str:
+    if x is None:
+        return "—"
+    if isinstance(x, float) and x.is_integer():
+        x = int(x)
+    return f"{x}{suffix}"
+
+
+def build_fund_risk_section(data_date: str = "", lume_dir: Path = None) -> str:
+    """基金层风控与规则动作（lume）。缺失/过期不静默：写进 prompt 让周报带数据缺口声明。"""
+    header = "## 基金层风控与规则动作（lume，仅百分比，不含金额）"
+    data, err = _lume_digest(lume_dir)
+    if err:
+        return (
+            f"{header}\n\n"
+            f"⚠️ **{err}**。本次周报**没有**基金层规则动作输入：调仓建议只能沿用上期口径，"
+            "并须在报告中明确注明「基金层风控数据缺失（未运行 lume fund-weekly）」。\n"
+        )
+
+    meta = data.get("meta") or {}
+    g = data.get("gauges") or {}
+    as_of = str(meta.get("as_of") or "")
+    as_of_c = as_of.replace("-", "")
+    dd = str(data_date or "").replace("-", "")
+    warn = ""
+    lag_txt = ""
+    if as_of_c and dd and dd > as_of_c:
+        try:
+            lag = (datetime.strptime(dd, "%Y%m%d") - datetime.strptime(as_of_c, "%Y%m%d")).days
+        except ValueError:
+            lag = None
+        if lag is not None:
+            lag_txt = f"（落后台账日期 {lag} 天）"
+            if lag > 5:
+                warn = (
+                    f"> 🚨 **lume 风控数据过期**：as_of {as_of} 落后台账日期 {dd} 共 {lag} 天"
+                    "（NAV 未刷新或 `make fund-weekly` 未成功）。以下数字**不得当作本周最新**，"
+                    "只能表述为「上次基金层风控（as_of " + as_of + "）」。\n\n"
+                )
+
+    sig = g.get("sigma_all") or {}
+    b5 = g.get("band5") or {}
+    rt = g.get("rates") or {}
+    ret = g.get("return") or {}
+    q = g.get("quality") or {}
+    rc_cat = g.get("rc_by_cat") or {}
+    rc_txt = "、".join(
+        f"{k} 权重 {v.get('weight')}% / 风险 {v.get('rc')}%" for k, v in rc_cat.items()
+    ) or "—"
+    top_rc = g.get("top_rc") or []
+    top_txt = "；".join(
+        f"{x.get('name')}（风险贡献 {x.get('rc')}%、权重 {x.get('weight')}%、σ {x.get('sigma_ann')}%）"
+        for x in top_rc[:3]
+    ) or "—"
+    lines = [
+        header,
+        "",
+        warn + f"数据基准：lume 基金风控卡（`make fund-weekly`），数据截止 **{as_of}{lag_txt}**（NAV 至 {meta.get('nav_latest')}，"
+        f"窗口 {(meta.get('window') or {}).get('start')}~{(meta.get('window') or {}).get('end')}，基金块占全资产 {meta.get('fund_weight')}%）。"
+        "σ/回撤为历史实测，收益类假设为显式假设；**本节不含金额**。",
+        "",
+        "### 风险仪表",
+        f"- 全资产年化 σ：**{_fmt_num(sig.get('lo'), '%')} / {_fmt_num(sig.get('mid'), '%')} / {_fmt_num(sig.get('hi'), '%')}**（低/中/高假设）；"
+        f"5 日 80% 区间 ±{_fmt_num(b5.get('mid'), '%')}",
+        f"- 日 1σ ≈ **{_fmt_num(g.get('daily_1sigma_pct'), '%')}** → 约为「单日 {meta.get('daily_limit_cny')} 元容忍度」的 **{_fmt_num(g.get('daily_1sigma_vs_limit'))} 倍**",
+        f"- 基金块（{_fmt_num(g.get('n_funds'))} 只）：σ {_fmt_num(g.get('sigma_fund'), '%')}、短窗口夏普 {_fmt_num(g.get('sharpe_short'))}、"
+        f"长窗口（2022 起）年化 {_fmt_num(g.get('ret_ann_long'), '%')} / σ {_fmt_num(g.get('sigma_long'), '%')} / 回撤 {_fmt_num(g.get('mdd_long'), '%')}、"
+        f"有效独立暴露 n_eff {_fmt_num(g.get('n_eff'))}；占全资产风险 {_fmt_num(g.get('risk_share_fund'), '%')}",
+        f"- 风险贡献：{rc_txt}；前三大风险源：{top_txt}",
+        f"- 利率冲击：+100bp 全资产 **{_fmt_num(rt.get('impact_up100'), '%')}**（其中超长期特别国债占 {_fmt_num(rt.get('share_gov'), '%')}、"
+        f"7-10 年政金债占 {_fmt_num(rt.get('share_bond710'), '%')}），+200bp {_fmt_num(rt.get('impact_up200'), '%')}，"
+        f"约是权益跌 20% 的 {_fmt_num(rt.get('rate_vs_equity'))} 倍；特别国债权重 {_fmt_num(rt.get('govlong_weight'), '%')}（久期约 {_fmt_num(rt.get('govlong_dur_mid'))} 年）、"
+        f"政金债权重 {_fmt_num(rt.get('bond710_weight'), '%')}；若特别国债按持有到期记，σ 中值 → {_fmt_num(g.get('sigma_all_hold_gov'), '%')}",
+        f"- 收益来源：久期红利已用掉（全资产 +{_fmt_num(ret.get('duration_gain_all_impact'))}pp/年，距历史最低只剩 {_fmt_num(ret.get('left_room_bp'))}bp）；"
+        f"路径/杠杆效率（Δ收益 / Δσ）："
+        + "；".join(
+            f"{lv.get('name')} {lv.get('w_now')}%→{lv.get('w_to')}%：+{lv.get('d_ret')}pp / +{lv.get('d_sigma')}pp = {lv.get('efficiency')}:1"
+            for lv in (g.get("levers") or [])
+        ),
+        f"- 三条路径全做回补 +{_fmt_num(ret.get('filled'))}pp，净 {_fmt_num(ret.get('residual'))}pp/年（相对过去），σ 中值 {_fmt_num(ret.get('sigma_all_after'), '%')}",
+        "",
+        "### 规则动作（调仓建议必须先原样列出本节，不得自行放宽或放大阈值）",
+        "| 规则 | 状态 | 动作 | 依据 |",
+        "|---|---|---|---|",
+    ]
+    for a in data.get("actions") or []:
+        st = _STATUS_ZH.get(a.get("status"), a.get("status") or "")
+        lines.append(
+            f"| {a.get('rule')} {a.get('title')} | {st} | {a.get('action')} | {a.get('detail')} |"
+        )
+    lines += [
+        "",
+        "状态含义：触发=本周应执行；条件触发=仅当预设触发条件满足时执行；未触发=本周无动作；缺数据=缺卡无法判断。",
+        "纪律：① 不得把 lume 的历史实现收益（如基金块短窗口 5.8%）当作未来预期；② 「触发」的规则不得被写成「可以不做」；"
+        "③ 「未触发」的规则不要自行改成触发；④ 数据质量声明里列出的未建模项不得当作零风险。",
+        "",
+        "### 备注（不构成动作，但影响判断口径）",
+    ]
+    lines += [f"- {n}" for n in (data.get("notes") or [])] or ["- （无）"]
+    lines += [
+        "",
+        "### 数据质量声明",
+        f"- 缺卡：{'、'.join(meta.get('missing') or []) or '无'}",
+        f"- 净值质量：被平滑 {_fmt_num(q.get('smooth_n'))} 只（{_fmt_num(q.get('smooth_weight'), '%')} 权重）、稀疏 {_fmt_num(q.get('sparse_n'))} 只（{_fmt_num(q.get('sparse_weight'), '%')} 权重），"
+        f"合计 {_fmt_num(q.get('flawed_weight'), '%')} 权重；修正后基金块 σ {_fmt_num(q.get('sigma_after_correction'), '%')}",
+        f"- 未建模：现金/黄金/外币等 {_fmt_num(rt.get('not_modeled_pct'), '%')} 权重不计国内久期；外币汇率、信用、赎回条款未建模",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def refresh_lume_if_stale(csv_date: str) -> None:
+    """台账更新后自动重算 lume 基金风控链（make fund-weekly），与 asset-lens 的 check_freshness 同思路。
+
+    新鲜判据：digest 的 as_of ≥ 台账日期，或 digest 的 generated_at 日期 ≥ 台账日期
+    （生成本身就是在该台账之后跑的；NAV 可能滞后台账 1–3 天，不能拿 as_of 卡死导致每次都重跑）。
+    lume 缺失或刷新失败只告警不退出——后续 build_fund_risk_section 会把「缺失/过期」写进 prompt。
+    """
+    if not (LUME / "Makefile").is_file():
+        print(f"⚠️ 未找到 lume 项目（{LUME}），跳过基金层风控刷新", flush=True)
+        return
+    data, err = _lume_digest()
+    if not err:
+        meta = data.get("meta") or {}
+        as_of = str(meta.get("as_of") or "").replace("-", "")
+        gen = str(meta.get("generated_at") or "")[:10].replace("-", "")
+        if csv_date and ((as_of and as_of >= csv_date) or (gen and gen >= csv_date)):
+            return
+    print(
+        f"🔄 lume 基金风控数据过期（as_of {(data.get('meta') or {}).get('as_of') or '缺失'}，台账 {csv_date}），"
+        "自动执行 make fund-weekly…",
+        flush=True,
+    )
+    try:
+        subprocess.run(
+            ["make", "fund-weekly"],
+            cwd=str(LUME),
+            capture_output=True,
+            text=True,
+            timeout=600,
+            check=True,
+        )
+        print("✅ lume 基金风控已刷新", flush=True)
+    except Exception as e:  # noqa: BLE001
+        detail = (getattr(e, "stderr", "") or getattr(e, "stdout", "") or str(e))[:400]
+        print(f"⚠️ lume 基金风控刷新失败（不阻断周报，按已有数据/缺口声明继续）：{detail}", flush=True)
+
+
 def build_fed_autofetch_section() -> str:
     """asset-lens market_env.json 的 Fed 自动抓取指标（若存在）。
 
@@ -1388,6 +1565,7 @@ def main():
     # 数据可能过期：先检查，过期则自动刷新 asset-lens（calculate/analyze/compare）再继续，
     # 确保后续 load_json 读到的是刷新后的最新快照。
     check_freshness(_latest_output_file(".json"))
+    refresh_lume_if_stale(get_csv_date())
     data = load_json()
     products = load_products()
     # 脱敏模式下的百分比换算基准：组合总资产（只在本机用，不进提示词）
@@ -1406,6 +1584,7 @@ def main():
     growth_details = build_growth_details(products)
     market_notes = load_market_notes(data_date)
     fed_section = build_fed_autofetch_section()
+    fund_risk_section = build_fund_risk_section(data_date)
     prior_section, prior_task = build_prior_review_section(data_date)
     if REDACT_AMOUNTS:
         # 上一期复盘是历史产物，里面带真实金额，脱敏模式下必须一起抹掉
@@ -1475,6 +1654,7 @@ def main():
 {market_context}
 
 {fed_section}
+{fund_risk_section}
 {market_notes}
 {prior_section}
 ## 投资效率
@@ -1495,6 +1675,10 @@ def main():
 1. **数据诊断**：基于快照数据，识别持仓中的结构问题（长期亏损、资金效率低、同类重复等）
 2. **风险警示**：指出需要关注的风险点，标注数据截止日期
 3. **调仓建议**：针对结构性问题提出具体操作建议，不预测市场方向
+4. **基金层风控与规则动作**：上节「基金层风控与规则动作（lume）」存在时——
+   - 调仓建议必须**先原样列出规则动作表**（规则 / 状态 / 动作），再按优先级展开解释；不得自行放宽或放大规则里的幅度/上限；
+   - 「触发」的规则不得写成「可以不做」；「未触发」的规则不要改成触发；
+   - 不得把 lume 的历史实现收益（如基金块短窗口年化）当作未来预期；lume 数据缺失或过期时如实标注「基金层风控数据缺失/过期（as_of …）」，不要编造。
 {prior_task}
 """
     out = BASE / "output/portfolio_review_prompt.md"
